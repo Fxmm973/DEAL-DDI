@@ -14,11 +14,16 @@ class RankedReference(NamedTuple):
 
 
 @torch.no_grad()
-def rank_references(metric, pairs, *, k=5):
+def rank_references(metric, pairs, *, k=5, drug_ids=None):
     """Return both directional top-k lists. Scoring still uses all eligible records."""
     if not isinstance(k, int) or k < 1:
         raise ValueError("k must be a positive integer.")
     embedding = metric.embed()
+    # The original ranking audit breaks equal similarities by drug identifier.
+    order = range(len(embedding))
+    if drug_ids is not None:
+        order = sorted(order, key=lambda i: drug_ids[i])
+    priority = torch.tensor(list(order), device=embedding.device)
     output = []
     for block in pairs.split(192):
         directions = []
@@ -29,8 +34,8 @@ def rank_references(metric, pairs, *, k=5):
             eligible.scatter_(1, target[:, None], False)
             similarity = embedding[target] @ embedding.T
             similarity.masked_fill_(~eligible, -torch.inf)
-            order = torch.argsort(similarity, dim=1, descending=True, stable=True)
-            indices = order[:, :k]
+            ranks = torch.argsort(similarity[:, priority], dim=1, descending=True, stable=True)
+            indices = priority[ranks[:, :k]]
             scores = similarity.gather(1, indices)
             labels = events.gather(1, indices)
             refs = []

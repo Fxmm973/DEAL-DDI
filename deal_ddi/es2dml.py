@@ -36,12 +36,12 @@ class ES2DML(nn.Module):
     def embed(self):
         return F.normalize(self.projection(self.features), dim=1)
 
-    def forward(self, pairs, embedding=None):
+    def forward(self, pairs, embedding=None, *, edge=None):
         if pairs.ndim != 2 or pairs.shape[1] != 2:
             raise ValueError("Expected only two drug indices per query.")
         anchor = torch.cat((pairs[:, 0], pairs[:, 1]))
         target = torch.cat((pairs[:, 1], pairs[:, 0]))
-        events = self.edge[anchor]
+        events = (self.edge if edge is None else edge)[anchor]
         valid = events >= 0
         # Exclude the query itself before computing either counts or votes.
         valid.scatter_(1, target[:, None], False)
@@ -53,7 +53,9 @@ class ES2DML(nn.Module):
         x = self.embed() if embedding is None else embedding
         similarity = (x[target] @ x.T) * self.beta
         similarity = similarity.masked_fill(~valid, -torch.inf)
-        peak = similarity.amax(1, keepdim=True)
+        # Select one maximizing index as in the training implementation. Dividing
+        # the gradient among tied maxima can change the learned projection.
+        peak = similarity.max(1, keepdim=True).values
         # A row without any eligible record contributes only the background.
         peak = torch.where(valid.any(1, keepdim=True), peak, 0.0)
         weights = (similarity - peak).exp()
@@ -82,8 +84,10 @@ class ES2DML(nn.Module):
         return self.eval()
 
     @torch.no_grad()
-    def correction(self, pairs, batch_size=192):
+    def correction(self, pairs, batch_size=192, *, edge=None):
         embedding = self.embed()
+        chunks = max(1, (len(pairs) + batch_size - 1) // batch_size)
         return torch.cat([
-            self(q, embedding) - self.prior.log() for q in pairs.split(batch_size)
+            self(q, embedding, edge=edge) - self.prior.log()
+            for q in torch.tensor_split(pairs, chunks)
         ])

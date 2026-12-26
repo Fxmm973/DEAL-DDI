@@ -18,6 +18,8 @@ def parser():
     )
     cli.add_argument("inputs", help="Local NumPy archive with train, queries and molecular inputs")
     cli.add_argument("--epochs", type=int, required=True, help="Maximum classifier epochs")
+    cli.add_argument("--min-epochs", type=int, default=1)
+    cli.add_argument("--min-gain", type=float, default=0.0)
     cli.add_argument("--patience", type=int, help="Stop after this many epochs without improvement")
     cli.add_argument("--metric-steps", type=int, default=520)
     cli.add_argument("--batch-size", type=int, default=256)
@@ -33,6 +35,8 @@ def parser():
 def run(args):
     with np.load(args.inputs, allow_pickle=False) as arrays:
         train, pairs = arrays["train"], arrays["queries"]
+        drug_ids = arrays["drug_ids"] if "drug_ids" in arrays else None
+        metric_bonds = arrays["metric_bond_graph"] if "metric_bond_graph" in arrays else None
         validation = arrays["validation"] if "validation" in arrays else None
         smiles = arrays["smiles"] if "smiles" in arrays else None
         encoder_inputs = (args.encoder_state, args.bpe_codes, args.vocabulary)
@@ -47,9 +51,11 @@ def run(args):
         else:
             sequence, bonds = arrays["sequence"], arrays["bond_graph"]
 
-    model = DEALDDI(sequence, bonds, train, device=args.device, seed=args.seed)
+    model = DEALDDI(sequence, bonds, train, device=args.device, seed=args.seed,
+                    drug_ids=drug_ids, metric_bond_graph=metric_bonds)
     model.fit(
         epochs=args.epochs, validation=validation, patience=args.patience,
+        min_epochs=args.min_epochs, min_gain=args.min_gain,
         metric_steps=args.metric_steps, batch_size=args.batch_size,
     )
     return model.predict(pairs, smiles=smiles)

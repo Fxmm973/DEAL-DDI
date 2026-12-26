@@ -34,15 +34,20 @@ def _indices(x, columns, n):
 class DEALDDI:
     """Train on labeled edges and predict events for previously unobserved pairs."""
 
-    def __init__(self, sequence, bond_graph, train, *, device="cpu", seed=0, beta=8.0):
+    def __init__(self, sequence, bond_graph, train, *, device="cpu", seed=0, beta=8.0,
+                 drug_ids=None, metric_bond_graph=None, n_classes=None):
         seq, bonds = _features(sequence), _features(bond_graph)
         if len(seq) != len(bonds):
             raise ValueError("The two views must use the same drug order.")
         self.train = _indices(train, 3, len(seq))
         labels = np.unique(self.train[:, 2])
-        if len(labels) < 2 or not np.array_equal(labels, np.arange(len(labels))):
-            raise ValueError("Event IDs must cover 0 through K-1 with K >= 2.")
-        self.n_classes = len(labels)
+        self.n_classes = len(labels) if n_classes is None else n_classes
+        if self.n_classes < 2 or labels[-1] >= self.n_classes:
+            raise ValueError("Provide contiguous event IDs or an explicit class count.")
+        self.drug_ids = None if drug_ids is None else tuple(map(str, drug_ids))
+        if self.drug_ids is not None:
+            if len(self.drug_ids) != len(seq) or len(set(self.drug_ids)) != len(seq):
+                raise ValueError("Expected one unique drug identifier per feature row.")
         self.seed = seed
         self.selected_epoch = None
         self._fitted = False
@@ -51,12 +56,20 @@ class DEALDDI:
         features = np.concatenate((seq, bonds), axis=1)
         self.features = torch.tensor(features, device=device)
         self.triples = torch.tensor(self.train, device=device)
-        self.graph = training_graph(self.triples)
+        # Both the classifier graph and its minibatches use the same permutation.
+        # The metric's sampling stream refers to the original training order.
+        order = np.random.RandomState(seed).permutation(len(self.train))
+        self.classifier_rows = self.triples[torch.as_tensor(order, device=device)]
+        self.graph = training_graph(self.classifier_rows)
 
         torch.manual_seed(seed)
         self.backbone = PairHead(self.n_classes, features.shape[1]).to(device)
         torch.manual_seed(731 + seed)
-        self.metric = ES2DML(bonds, self.train, self.n_classes, beta).to(device)
+        # A separately cached readout must represent the same 2D view and row order.
+        metric_bonds = bonds if metric_bond_graph is None else _features(metric_bond_graph)
+        if metric_bonds.shape != bonds.shape:
+            raise ValueError("Mismatched 2D readout shapes.")
+        self.metric = ES2DML(metric_bonds, self.train, self.n_classes, beta).to(device)
 
     def _held_out(self, pairs):
         q = torch.as_tensor(pairs, device=self.features.device)
@@ -64,19 +77,19 @@ class DEALDDI:
             raise ValueError("Query pairs must be disjoint from training in both orders.")
         return q
 
-    def _queries(self, pairs, *, allow_unseen=False):
+    def _queries(self, pairs, *, allow_unseen=False, history_only=False):
         if not self._fitted:
             raise RuntimeError("Fit the model before scoring pairs.")
         pairs = _indices(pairs, 2, len(self.features))
         seen = self.seen[pairs].sum(axis=1)
-        if np.any(seen == 0):
+        if not history_only and np.any(seen == 0):
             raise ValueError("At least one drug must have a training history.")
-        if not allow_unseen and np.any(seen != 2):
+        if not history_only and not allow_unseen and np.any(seen != 2):
             raise ValueError("Both drugs must have a training history.")
         return pairs, self._held_out(pairs)
 
     def fit(self, *, epochs, metric_steps=520, batch_size=256, validation=None,
-            patience=None, min_gain=0.0):
+            patience=None, min_gain=0.0, min_epochs=1):
         """Fit each module on training records. Validation selects the classifier epoch."""
         if min(epochs, metric_steps, batch_size) < 1:
             raise ValueError("Training lengths and batch size must be positive.")
@@ -88,9 +101,9 @@ class DEALDDI:
             validation = torch.as_tensor(validation, device=self.features.device)
         self._fitted = False
         self.selected_epoch = fit_classifier(
-            self.backbone, self.features, self.graph, self.triples, seed=self.seed,
+            self.backbone, self.features, self.graph, self.classifier_rows, seed=self.seed,
             epochs=epochs, batch_size=batch_size, validation=validation,
-            patience=patience, min_gain=min_gain,
+            patience=patience, min_gain=min_gain, min_epochs=min_epochs,
         )
         self.metric.fit(self.triples, seed=self.seed, steps=metric_steps)
         self._fitted = True
@@ -99,7 +112,17 @@ class DEALDDI:
     def references(self, pairs, *, k=5):
         """Rank training neighbors with the first and then the second drug fixed."""
         _, q = self._queries(pairs)
-        return rank_references(self.metric, q, k=k)
+        return rank_references(self.metric, q, k=k, drug_ids=self.drug_ids)
+
+    def score_after_observation(self, observation, pairs, **kwargs):
+        """Predict for a previously unseen drug after one private labeled observation."""
+        from .single_observation import adjusted_scores
+
+        if not self._fitted:
+            raise RuntimeError("Fit the model before adding a private observation.")
+        observed = _indices([_array(observation)], 3, len(self.features))[0]
+        queries = _indices(pairs, 2, len(self.features))
+        return adjusted_scores(self, observed, queries, **kwargs)
 
     def predict(self, pairs, *, smiles=None, alpha=0.15, fusion_weight=1.0):
         """Return event IDs, using same-role structural matching for one unseen drug."""
@@ -116,9 +139,10 @@ class DEALDDI:
         return predictions
 
     @torch.no_grad()
-    def score_pairs(self, pairs, *, alpha=0.15, fusion_weight=1.0):
-        """Return raw event scores for unseen pairs of previously observed drugs."""
-        pairs, q = self._queries(pairs)
+    def score_pairs(self, pairs, *, alpha=0.15, fusion_weight=1.0, history_only=False,
+                    molecular_weight=2.0, profile_weight=8.0):
+        """Use history_only for weak supervision without fingerprint routing."""
+        pairs, q = self._queries(pairs, history_only=history_only)
         if not np.isfinite(fusion_weight):
             raise ValueError("The fusion weight must be finite.")
         self.backbone.eval()
@@ -127,6 +151,9 @@ class DEALDDI:
         logits = torch.cat([
             self.backbone.predict_pairs(nodes, batch) for batch in q.split(256)
         ]).cpu().numpy().astype(np.float64)
-        evidence = correction(self.train, pairs, self.features, self.n_classes, alpha=alpha)
+        evidence = correction(
+            self.train, pairs, self.features, self.n_classes, alpha=alpha,
+            molecular_weight=molecular_weight, profile_weight=profile_weight,
+        )
         vote = self.metric.correction(q).cpu().numpy()
         return (logits + evidence).astype(np.float32) + fusion_weight * vote

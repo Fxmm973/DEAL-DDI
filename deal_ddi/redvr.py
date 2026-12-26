@@ -48,7 +48,7 @@ def _one_side(train, pairs, molecular, n_classes, alpha):
     return mol, rel
 
 
-def priors(train, pairs, n_drugs, n_classes):
+def priors(train, pairs, n_drugs, n_classes, *, pseudocount=0.0):
     a, b, event = train.T
 
     def counts(index):
@@ -56,7 +56,12 @@ def priors(train, pairs, n_drugs, n_classes):
         return flat.reshape(n_drugs, n_classes)
 
     left, right = counts(a), counts(b)
-    prior = left.sum(0) / len(train)
+    if not np.isfinite(pseudocount) or pseudocount < 0:
+        raise ValueError("Invalid event pseudocount.")
+    prior = (left.sum(0) + pseudocount) / (len(train) + pseudocount * n_classes)
+    if pseudocount:
+        prior = prior.astype(np.float32)
+        left, right = left.astype(np.float32), right.astype(np.float32)
     if np.any(prior == 0):
         raise ValueError("Each event must occur in the training graph.")
 
@@ -68,15 +73,18 @@ def priors(train, pairs, n_drugs, n_classes):
 
 
 def correction(train, pairs, features, n_classes, *, alpha=0.15,
-               molecular_weight=2.0, profile_weight=8.0):
+               molecular_weight=2.0, profile_weight=8.0, kernel=None, pseudocount=0.0):
     """Return the additive correction for ordered, unlabeled pairs."""
     if pairs.ndim != 2 or pairs.shape[1] != 2:
         raise ValueError("Expected an array of ordered pairs without event labels.")
     if alpha <= 0 or not np.isfinite(alpha):
         raise ValueError("Smoothing must be positive and finite.")
-    kernel = molecule_kernel(features)
+    if kernel is None:
+        kernel = molecule_kernel(features)
+    elif kernel.shape != (len(features), len(features)) or not np.isfinite(kernel).all():
+        raise ValueError("Invalid molecular kernel.")
     left = _one_side(train, pairs, kernel, n_classes, alpha)
     right = _one_side(train[:, [1, 0, 2]], pairs[:, ::-1], kernel, n_classes, alpha)
     molecular, profile = [(u + v) * 0.5 for u, v in zip(left, right)]
-    freq, role = priors(train, pairs, len(features), n_classes)
+    freq, role = priors(train, pairs, len(features), n_classes, pseudocount=pseudocount)
     return freq + role + molecular_weight * molecular + profile_weight * profile

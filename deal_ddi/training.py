@@ -25,17 +25,17 @@ def _validation_f1(head, features, graph, validation):
 
 
 def fit_classifier(head, features, graph, triples, *, seed, epochs, batch_size,
-                   validation=None, patience=None, min_gain=0.0):
-    """Train with one seeded permutation. Keep only the selected state in memory."""
+                   validation=None, patience=None, min_gain=0.0, min_epochs=1):
+    """Train on the same ordered triples as the graph. Keep only the selected state in memory."""
+    if not 1 <= min_epochs <= epochs:
+        raise ValueError("Minimum epochs must be between one and the training budget.")
     if patience is not None and (validation is None or patience < 1):
         raise ValueError("Patience requires validation triples and a positive limit.")
     if min_gain < 0 or not np.isfinite(min_gain):
         raise ValueError("Minimum improvement must be nonnegative and finite.")
     torch.manual_seed(seed)
     optimizer = torch.optim.Adam(head.parameters(), lr=0.001, weight_decay=0.0005)
-    order = np.random.RandomState(seed).permutation(len(triples))
-    index = torch.as_tensor(order, device=features.device, dtype=torch.long)
-    batches = triples[index].split(batch_size)
+    batches = triples.split(batch_size)
     best_epoch, best_score, best_state = 0, -np.inf, None
 
     for epoch in range(1, epochs + 1):
@@ -55,7 +55,7 @@ def fit_classifier(head, features, graph, triples, *, seed, epochs, batch_size,
         if score > best_score + min_gain:
             best_epoch, best_score = epoch, score
             best_state = deepcopy(head.state_dict())
-        elif patience is not None and epoch - best_epoch >= patience:
+        elif patience is not None and epoch >= min_epochs and epoch - best_epoch >= patience:
             break
 
     if best_state is not None:

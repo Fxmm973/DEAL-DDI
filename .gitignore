@@ -1,0 +1,13 @@
+# Keep local research artifacts out of this source-only repository.
+/*
+!/.gitignore
+!/README.md
+!/THIRD_PARTY_NOTICES.md
+!/requirements.txt
+!/deal_ddi/
+/deal_ddi/*
+!/deal_ddi/__init__.py
+!/deal_ddi/backbone.py
+!/deal_ddi/es2dml.py
+!/deal_ddi/model.py
+!/deal_ddi/redvr.py

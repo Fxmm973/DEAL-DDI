@@ -1,6 +1,6 @@
 # Third-party notices
 
-The relational classifier in deal_ddi/backbone.py is adapted from MHAFR-DDI. The original license follows.
+The molecular encoders in deal_ddi/molecular/ and the relational classifier in deal_ddi/backbone.py are adapted from MHAFR-DDI. The original license follows.
 
 MIT License
 

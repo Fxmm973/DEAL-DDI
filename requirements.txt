@@ -1,4 +1,6 @@
 numpy
 scipy
-torch
-torch-geometric
+torch>=2.1
+torch-geometric>=2.4
+rdkit
+subword-nmt

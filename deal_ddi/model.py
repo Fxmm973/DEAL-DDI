@@ -2,11 +2,13 @@
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from .backbone import PairHead, training_graph
 from .es2dml import ES2DML
 from .redvr import correction
+from .cold_start import nearest_events
+from .references import rank_references
+from .training import fit_classifier
 
 
 def _array(x):
@@ -30,7 +32,7 @@ def _indices(x, columns, n):
 
 
 class DEALDDI:
-    """Known-drug branch. Use aligned sequence and bond-graph descriptors."""
+    """Train on labeled edges and predict events for previously unobserved pairs."""
 
     def __init__(self, sequence, bond_graph, train, *, device="cpu", seed=0, beta=8.0):
         seq, bonds = _features(sequence), _features(bond_graph)
@@ -42,6 +44,7 @@ class DEALDDI:
             raise ValueError("Event IDs must cover 0 through K-1 with K >= 2.")
         self.n_classes = len(labels)
         self.seed = seed
+        self.selected_epoch = None
         self._fitted = False
         self.seen = np.zeros(len(seq), dtype=bool)
         self.seen[self.train[:, :2]] = True
@@ -55,44 +58,69 @@ class DEALDDI:
         torch.manual_seed(731 + seed)
         self.metric = ES2DML(bonds, self.train, self.n_classes, beta).to(device)
 
-    def fit(self, *, epochs, metric_steps=520, batch_size=256):
-        """Fit the classifier and the masked-event projection independently."""
+    def _held_out(self, pairs):
+        q = torch.as_tensor(pairs, device=self.features.device)
+        if (self.metric.edge[q[:, 0], q[:, 1]] >= 0).any():
+            raise ValueError("Query pairs must be disjoint from training in both orders.")
+        return q
+
+    def _queries(self, pairs, *, allow_unseen=False):
+        if not self._fitted:
+            raise RuntimeError("Fit the model before scoring pairs.")
+        pairs = _indices(pairs, 2, len(self.features))
+        seen = self.seen[pairs].sum(axis=1)
+        if np.any(seen == 0):
+            raise ValueError("At least one drug must have a training history.")
+        if not allow_unseen and np.any(seen != 2):
+            raise ValueError("Both drugs must have a training history.")
+        return pairs, self._held_out(pairs)
+
+    def fit(self, *, epochs, metric_steps=520, batch_size=256, validation=None,
+            patience=None, min_gain=0.0):
+        """Fit each module on training records. Validation selects the classifier epoch."""
         if min(epochs, metric_steps, batch_size) < 1:
             raise ValueError("Training lengths and batch size must be positive.")
+        if validation is not None:
+            validation = _indices(validation, 3, len(self.features))
+            if validation[:, 2].max() >= self.n_classes:
+                raise ValueError("Validation label is outside the training event space.")
+            self._held_out(validation[:, :2])
+            validation = torch.as_tensor(validation, device=self.features.device)
         self._fitted = False
-        torch.manual_seed(self.seed)
-        self.backbone.train()
-        opt = torch.optim.Adam(self.backbone.parameters(), lr=0.001, weight_decay=0.0005)
-        order = np.random.RandomState(self.seed).permutation(len(self.train))
-        index = torch.as_tensor(order, device=self.features.device, dtype=torch.long)
-        batches = self.triples[index].split(batch_size)
-        for _ in range(epochs):
-            for batch in batches:
-                opt.zero_grad(set_to_none=True)
-                logits = self.backbone(self.features, *self.graph, batch[:, :2])
-                loss = F.cross_entropy(logits, batch[:, 2])
-                if not torch.isfinite(loss):
-                    raise FloatingPointError("Non-finite classifier loss.")
-                loss.backward()
-                opt.step()
-        self.backbone.eval()
+        self.selected_epoch = fit_classifier(
+            self.backbone, self.features, self.graph, self.triples, seed=self.seed,
+            epochs=epochs, batch_size=batch_size, validation=validation,
+            patience=patience, min_gain=min_gain,
+        )
         self.metric.fit(self.triples, seed=self.seed, steps=metric_steps)
         self._fitted = True
         return self
 
+    def references(self, pairs, *, k=5):
+        """Rank training neighbors with the first and then the second drug fixed."""
+        _, q = self._queries(pairs)
+        return rank_references(self.metric, q, k=k)
+
+    def predict(self, pairs, *, smiles=None, alpha=0.15, fusion_weight=1.0):
+        """Return event IDs, using same-role structural matching for one unseen drug."""
+        pairs, _ = self._queries(pairs, allow_unseen=True)
+        cold = ~self.seen[pairs].all(1)
+        predictions = np.empty(len(pairs), dtype=np.int64)
+        if cold.any():
+            if smiles is None or len(smiles) != len(self.features):
+                raise ValueError("Cold start requires one SMILES per feature row.")
+            predictions[cold] = nearest_events(self.train, pairs[cold], smiles)
+        if (~cold).any():
+            scores = self.score_pairs(pairs[~cold], alpha=alpha, fusion_weight=fusion_weight)
+            predictions[~cold] = scores.argmax(1)
+        return predictions
+
     @torch.no_grad()
     def score_pairs(self, pairs, *, alpha=0.15, fusion_weight=1.0):
         """Return raw event scores for unseen pairs of previously observed drugs."""
-        if not self._fitted:
-            raise RuntimeError("Fit the model before scoring pairs.")
-        pairs = _indices(pairs, 2, len(self.features))
-        if not self.seen[pairs].all():
-            raise ValueError("Both drugs must have a training history.")
+        pairs, q = self._queries(pairs)
         if not np.isfinite(fusion_weight):
             raise ValueError("The fusion weight must be finite.")
-        q = torch.as_tensor(pairs, device=self.features.device)
-        if (self.metric.edge[q[:, 0], q[:, 1]] >= 0).any():
-            raise ValueError("Query pairs must be disjoint from training in both orders.")
         self.backbone.eval()
         self.metric.eval()
         nodes = self.backbone.encode_nodes(self.features, *self.graph)
